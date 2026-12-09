@@ -32,6 +32,7 @@ def cleanup_bad_data():
 User = get_user_model()
 
 
+
 def validate_password_strength(password):
     """Check password has at least 1 uppercase, 1 digit, and 1 special character."""
     errors = []
