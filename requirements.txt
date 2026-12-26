@@ -1,4 +1,6 @@
-Django>=4.0
+Django>=4.2
+django-storages[s3]>=1.14.6,<2
+boto3>=1.36,<2
 requests
 python-docx
 PyPDF2

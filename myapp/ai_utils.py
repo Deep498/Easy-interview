@@ -6,6 +6,8 @@ import json
 import re
 import requests
 import time
+from contextlib import nullcontext
+from pathlib import Path
 from django.conf import settings
 
 
@@ -61,35 +63,27 @@ def call_gemini(prompt):
 
 
 def extract_resume_text(file_path):
-    """Extract text from a .docx or .pdf resume file."""
-    text = ""
-    file_path = str(file_path)
+    """Read a named binary stream or local path; callers own supplied streams."""
+    is_stream = hasattr(file_path, 'read')
+    extension = Path(file_path.name if is_stream else file_path).suffix.lower()
+    if extension not in ('.docx', '.pdf'):
+        return "Resume uploaded (unsupported format)"
 
-    if file_path.endswith('.docx'):
-        try:
-            import docx
-            doc = docx.Document(file_path)
-            text = '\n'.join([para.text for para in doc.paragraphs if para.text.strip()])
-        except Exception as e:
-            print(f"Error reading DOCX: {e}")
-            text = "Resume uploaded (could not extract text)"
+    try:
+        with nullcontext(file_path) if is_stream else open(file_path, 'rb') as stream:
+            stream.seek(0)
+            if extension == '.docx':
+                import docx
+                doc = docx.Document(stream)
+                text = '\n'.join(para.text for para in doc.paragraphs if para.text.strip())
+            else:
+                import PyPDF2
+                reader = PyPDF2.PdfReader(stream)
+                text = '\n'.join(filter(None, (page.extract_text() for page in reader.pages)))
+    except Exception:
+        return "Resume uploaded (could not extract text)"
 
-    elif file_path.endswith('.pdf'):
-        try:
-            import PyPDF2
-            with open(file_path, 'rb') as f:
-                reader = PyPDF2.PdfReader(f)
-                for page in reader.pages:
-                    page_text = page.extract_text()
-                    if page_text:
-                        text += page_text + '\n'
-        except Exception as e:
-            print(f"Error reading PDF: {e}")
-            text = "Resume uploaded (could not extract text)"
-    else:
-        text = "Resume uploaded (unsupported format)"
-
-    return text.strip() if text.strip() else "No content extracted from resume"
+    return text.strip() or "No content extracted from resume"
 
 
 def extract_skills_from_resume(resume_text):

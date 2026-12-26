@@ -1,14 +1,14 @@
 import json
 import time
-import os
 import re
 import uuid
-from django.core.files.storage import FileSystemStorage
+from django.core.files.storage import default_storage
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.http import JsonResponse
+from django.http import FileResponse, JsonResponse
+from django.views.decorators.cache import never_cache
 from django.utils import timezone
 from django.db.models import Avg, Count, Q, F
 from django.urls import path, reverse
@@ -374,6 +374,17 @@ def home(request):
     return render(request, "myapp/home.html", context)
 
 
+def _read_resume(name):
+    """Read an object key without requiring a local filesystem path."""
+    if not name:
+        return ""
+    try:
+        with default_storage.open(name, "rb") as stream:
+            return extract_resume_text(stream)
+    except FileNotFoundError:
+        return ""
+
+
 @login_required
 def resume_view(request):
     """Upload resume (Step 1)."""
@@ -396,9 +407,10 @@ def resume_view(request):
             messages.error(request, "Resume must be under 3 MB in size.")
             return redirect("resume")
 
-        fs = FileSystemStorage(location=os.path.join(settings.MEDIA_ROOT, 'resumes'))
-        filename = fs.save(resume_file.name, resume_file)
-        request.session['temp_resume_filename'] = filename
+        # Use the field's upload_to and max_length without creating an interview yet.
+        pending = Interview(user=request.user)
+        pending.resume.save(resume_file.name, resume_file, save=False)
+        request.session['temp_resume_filename'] = pending.resume.name.removeprefix('resumes/')
 
         return redirect("configure_interview")
 
@@ -424,6 +436,8 @@ def configure_interview(request):
         messages.error(request, "Please upload a resume first.")
         return redirect("resume")
 
+    resume_name = f"resumes/{filename}" if filename else latest_with_resume.resume.name
+
     if request.method == "POST":
         interview_type = request.POST.get("interview_type")
         skills = request.POST.getlist("skills")
@@ -441,36 +455,21 @@ def configure_interview(request):
         if not skills:
             skills = ['general']
 
-        interview = Interview.objects.create(
+        Interview.objects.create(
             user=request.user,
+            resume=resume_name,
             interview_type=interview_type,
             skills=','.join(skills),
             difficulty_level=difficulty_level,
         )
-        
-        if filename:
-            interview.resume.name = f"resumes/{filename}"
-            if 'temp_resume_filename' in request.session:
-                del request.session['temp_resume_filename']
-        elif latest_with_resume:
-            interview.resume = latest_with_resume.resume
-            
-        interview.save()
+        request.session.pop('temp_resume_filename', None)
 
         messages.success(request, "Configuration saved successfully! Click 'Start Interview' to begin.")
         return redirect("home")
 
     # Extract skills from resume for pre-selection
-    detected_skills = []
-    resume_path = None
-    if filename:
-        resume_path = os.path.join(settings.MEDIA_ROOT, 'resumes', filename)
-    elif latest_with_resume:
-        resume_path = os.path.join(settings.MEDIA_ROOT, str(latest_with_resume.resume))
-
-    if resume_path and os.path.exists(resume_path):
-        resume_text = extract_resume_text(resume_path)
-        detected_skills = extract_skills_from_resume(resume_text)
+    resume_text = _read_resume(resume_name)
+    detected_skills = extract_skills_from_resume(resume_text) if resume_text else []
 
     return render(request, "myapp/configure_interview.html", {
         'skill_choices': Interview.SKILL_CHOICES,
@@ -480,6 +479,7 @@ def configure_interview(request):
     })
 
 @login_required
+@never_cache
 def view_resume(request):
     """View the latest uploaded resume."""
     latest_with_resume = Interview.objects.filter(
@@ -491,7 +491,7 @@ def view_resume(request):
         return redirect("resume")
         
     return render(request, "myapp/view_resume.html", {
-        'resume_url': f"{latest_with_resume.resume.url}?v={int(timezone.now().timestamp())}"
+        'resume_url': latest_with_resume.resume.url,
     })
 
 @login_required
@@ -527,8 +527,7 @@ def start_interview(request):
         )
 
     # Extract resume text
-    resume_path = os.path.join(settings.MEDIA_ROOT, str(interview.resume))
-    resume_text = extract_resume_text(resume_path)
+    resume_text = _read_resume(interview.resume.name)
 
     # Get skills as a list for filtering and AI
     skills_list = interview.skills_list
@@ -762,8 +761,7 @@ def retry_interview(request, interview_id=None):
     seen_questions_normalized = [q.strip().lower() for q in seen_qs_raw if q]
 
     # Extract resume and generate fresh questions
-    resume_path = os.path.join(settings.MEDIA_ROOT, str(interview.resume))
-    resume_text = extract_resume_text(resume_path)
+    resume_text = _read_resume(interview.resume.name)
     questions_data = generate_questions(
         resume_text, 
         interview.interview_type, 
@@ -1210,6 +1208,8 @@ def admin_logout(request):
     return redirect("login")
 
 
+@login_required
+@never_cache
 def admin_view_resume(request, interview_id):
     """Allow admin to view/download a user's resume."""
     if not request.user.is_staff:
@@ -1219,12 +1219,10 @@ def admin_view_resume(request, interview_id):
         messages.error(request, "No resume file found for this interview.")
         return redirect("admin_reports")
 
-    file_path = os.path.join(settings.MEDIA_ROOT, str(interview.resume))
-    if os.path.exists(file_path):
-        from django.http import FileResponse
-        return FileResponse(open(file_path, 'rb'), as_attachment=False)
-    else:
-        messages.error(request, "Resume file not found on disk.")
+    try:
+        return FileResponse(interview.resume.open('rb'), as_attachment=False)
+    except FileNotFoundError:
+        messages.error(request, "Resume file not found in storage.")
         return redirect("admin_reports")
 
 

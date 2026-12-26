@@ -1,7 +1,7 @@
 """
 Django settings for myproject project.
 """
-import os.path
+import os
 from pathlib import Path
 import pymysql
 from dotenv import load_dotenv
@@ -94,13 +94,30 @@ STATIC_URL = '/static/'
 STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
-# WhiteNoise settings for absolute compatibility
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedStaticFilesStorage'
+STORAGES = {
+    'default': {
+        'BACKEND': 'storages.backends.s3.S3Storage',
+        'OPTIONS': {
+            'access_key': os.environ['AWS_ACCESS_KEY_ID'],
+            'secret_key': os.environ['AWS_SECRET_ACCESS_KEY'],
+            'endpoint_url': os.environ['AWS_ENDPOINT_URL_S3'],
+            'region_name': os.environ['AWS_REGION'],
+            'bucket_name': os.environ['AWS_STORAGE_BUCKET_NAME'],
+            'addressing_style': 'path',
+            'signature_version': 's3v4',
+            # Rely on the private bucket policy; do not send object ACLs.
+            'default_acl': None,
+            'file_overwrite': False,
+            'querystring_auth': True,
+            'querystring_expire': 300,
+        },
+    },
+    'staticfiles': {
+        'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage',
+    },
+}
 WHITENOISE_MANIFEST_STRICT = False
 WHITENOISE_USE_FINDERS = True
-
-MEDIA_URL = '/media/'
-MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
