@@ -2,8 +2,6 @@
    EASY INTERVIEW - Premium Dark Design System
    ============================================ */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
-
 /* ===== CSS VARIABLES ===== */
 :root {
     --bg-primary: #0a0e1a;
@@ -41,7 +39,7 @@
     --shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.5);
     --shadow-glow: 0 0 30px var(--accent-glow);
 
-    --transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    --transition: all 0.18s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 /* ===== GLOBAL ===== */
@@ -1617,13 +1615,13 @@ a:hover { color: var(--accent-secondary); }
 }
 
 .animate-in {
-    animation: fadeIn 0.4s ease forwards;
+    animation: fadeIn 0.18s ease forwards;
 }
 
-.delay-1 { animation-delay: 0.1s; opacity: 0; }
-.delay-2 { animation-delay: 0.2s; opacity: 0; }
-.delay-3 { animation-delay: 0.3s; opacity: 0; }
-.delay-4 { animation-delay: 0.4s; opacity: 0; }
+.delay-1 { animation-delay: 0.02s; opacity: 0; }
+.delay-2 { animation-delay: 0.04s; opacity: 0; }
+.delay-3 { animation-delay: 0.06s; opacity: 0; }
+.delay-4 { animation-delay: 0.08s; opacity: 0; }
 
 /* ===== RESULT ACTIONS ===== */
 .result-actions {

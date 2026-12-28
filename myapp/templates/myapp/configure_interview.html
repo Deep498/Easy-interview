@@ -13,14 +13,15 @@
 <div class="glass-card animate-in delay-1">
     <form method="POST">
         {% csrf_token %}
+        <input type="hidden" name="config_submit_token" value="{{ config_submit_token }}">
 
         {% if has_new_upload %}
         <div style="padding: 14px 20px; background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: var(--radius-md); margin-bottom: 24px; font-size: 14px; color: var(--accent-primary);">
-            ✨ New Resume Uploaded Successfully! Now configure your interview details.
+            ✨ New Resume Uploaded Successfully (<strong>{{ active_resume_name }}</strong>)! Now configure your interview details.
         </div>
-        {% elif latest_resume %}
+        {% elif active_resume_name %}
         <div style="padding: 14px 20px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.2); border-radius: var(--radius-md); margin-bottom: 24px; font-size: 14px; color: var(--success);">
-            📎 Using Existing Resume: <strong>{{ latest_resume.resume.name|cut:"resumes/" }}</strong>
+            📎 Using Active Resume: <strong>{{ active_resume_name }}</strong>
         </div>
         {% endif %}
 
@@ -80,16 +81,61 @@
         <div id="skills-section" class="form-group" style="margin-bottom: 32px;">
             <label class="form-label" style="font-size: 15px; margin-bottom: 12px;">🛠️ Select Skills / Technologies</label>
             
-            {% if detected_skills %}
+            {% if ai_error_message %}
+            <div class="alert alert-warning" style="margin-bottom: 16px;">
+                ⚠️ {{ ai_error_message }}
+            </div>
+            {% endif %}
+
+            {% if detected_skills or detected_technologies or detected_education or detected_experience %}
             <div style="margin-bottom: 20px; padding: 15px; background: rgba(255, 255, 255, 0.03); border: 1px dashed rgba(255, 255, 255, 0.1); border-radius: var(--radius-md);">
-                <span style="font-size: 13px; color: var(--accent-secondary); display: block; margin-bottom: 10px;">✨ AI Detected Skills from your Resume:</span>
-                <div style="display: flex; flex-wrap: wrap; gap: 8px;">
-                    {% for skill in detected_skills %}
-                    <span class="skill-badge" style="background: rgba(99, 102, 241, 0.15); color: var(--accent-primary); padding: 4px 12px; border-radius: 20px; font-size: 12px; border: 1px solid rgba(99, 102, 241, 0.3);">
-                        {{ skill }}
-                    </span>
-                    {% endfor %}
+                <span style="font-size: 13px; color: var(--accent-secondary); display: block; margin-bottom: 10px;">
+                    {% if ai_available %}✨ AI Detected Resume Insights:{% else %}🔎 Detected Resume Highlights:{% endif %}
+                </span>
+
+                {% if detected_skills %}
+                <div style="margin-bottom: 10px;">
+                    <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px;">Skills</div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                        {% for skill in detected_skills %}
+                        <span class="skill-badge" style="background: rgba(99, 102, 241, 0.15); color: var(--accent-primary); padding: 4px 12px; border-radius: 20px; font-size: 12px; border: 1px solid rgba(99, 102, 241, 0.3);">
+                            {{ skill }}
+                        </span>
+                        {% endfor %}
+                    </div>
                 </div>
+                {% endif %}
+
+                {% if detected_technologies %}
+                <div style="margin-bottom: 10px;">
+                    <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px;">Technologies &amp; Tools</div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                        {% for tech in detected_technologies %}
+                        <span class="skill-badge" style="background: rgba(16, 185, 129, 0.12); color: var(--success); padding: 4px 12px; border-radius: 20px; font-size: 12px; border: 1px solid rgba(16, 185, 129, 0.25);">
+                            {{ tech }}
+                        </span>
+                        {% endfor %}
+                    </div>
+                </div>
+                {% endif %}
+
+                {% if detected_education %}
+                <div style="margin-bottom: 8px;">
+                    <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px;">Education</div>
+                    <div style="font-size: 12px; color: var(--text-secondary);">
+                        {{ detected_education|join:" · " }}
+                    </div>
+                </div>
+                {% endif %}
+
+                {% if detected_experience %}
+                <div>
+                    <div style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px;">Experience &amp; Projects</div>
+                    <div style="font-size: 12px; color: var(--text-secondary);">
+                        {{ detected_experience|join:" · " }}
+                    </div>
+                </div>
+                {% endif %}
             </div>
             {% endif %}
 
@@ -97,7 +143,7 @@
                 {% for value, label in skill_choices %}
                 <div>
                     <input type="checkbox" name="skills" value="{{ value }}" id="skill-{{ value }}" class="skill-checkbox"
-                        {% if label in detected_skills or value in detected_skills %}checked{% endif %}>
+                        {% if value in matched_skill_values %}checked{% endif %}>
                     <label for="skill-{{ value }}" class="skill-label">{{ label }}</label>
                 </div>
                 {% endfor %}
@@ -109,7 +155,7 @@
 
         <div class="text-center" style="display: flex; gap: 16px; justify-content: center;">
             <a href="{% url 'resume' %}" class="btn-outline-glass btn-lg">← Back to Upload</a>
-            <button type="submit" class="btn-primary-glow btn-lg" style="min-width: 280px;">
+            <button type="submit" class="btn-primary-glow btn-lg" data-loading-text="Saving Configuration..." style="min-width: 280px;">
                 ✅ Save Configuration →
             </button>
         </div>

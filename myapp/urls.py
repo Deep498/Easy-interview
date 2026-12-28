@@ -19,6 +19,7 @@ urlpatterns = [
     path('home/', views.home, name='home'),
     path('resume/', views.resume_view, name='resume'),
     path('view-resume/', views.view_resume, name='view_resume'),
+    path('view-resume/file/', views.serve_latest_resume, name='serve_latest_resume'),
     path('configure-interview/', views.configure_interview, name='configure_interview'),
     path('start-interview/', views.start_interview, name='start_interview'),
     path('interview/<int:interview_id>/', views.take_interview, name='interview'),

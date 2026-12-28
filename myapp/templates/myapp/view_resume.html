@@ -6,7 +6,7 @@
 <div class="animate-in">
     <div class="text-center" style="margin-bottom: 24px;">
         <h1 class="page-title">Your Current Resume 📄</h1>
-        <p class="page-subtitle">This is the latest resume we have on file for you.</p>
+        <p class="page-subtitle">This is the latest resume we have on file for you{% if resume_filename %}: <strong>{{ resume_filename }}</strong>{% endif %}.</p>
     </div>
 </div>
 

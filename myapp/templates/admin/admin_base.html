@@ -5,14 +5,14 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>{% block title %}Admin | Easy Interview{% endblock %}</title>
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=30">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=31">
 </head>
 <body class="admin-body">
 
 <div id="wrapper">
 
     <!-- SIDEBAR OVERLAY (Mobile) -->
-    <div class="sidebar-overlay" onclick="document.querySelector('.sidebar').classList.remove('open'); this.classList.remove('show');"></div>
+    <div class="sidebar-overlay"></div>
 
     <!-- ADMIN SIDEBAR -->
     <div class="sidebar admin-sidebar">
@@ -59,7 +59,7 @@
         <!-- TOPBAR -->
         <div class="topbar">
             <div style="display: flex; align-items: center; gap: 12px;">
-                <button class="mobile-menu-btn" onclick="document.querySelector('.sidebar').classList.toggle('open'); document.querySelector('.sidebar-overlay').classList.toggle('show');">☰</button>
+                <button class="mobile-menu-btn" type="button" aria-label="Toggle Menu">☰</button>
                 <div class="topbar-title">
                     {% block page_title %}<span>Admin Dashboard</span>{% endblock %}
                 </div>
@@ -108,7 +108,7 @@
     </div>
 </div>
 
-<script src="{% static 'js/main.js' %}?v=30"></script>
+<script src="{% static 'js/main.js' %}?v=31" defer></script>
 <script>
     // Theme Switcher Logic for Admin Side
     const adminThemeToggle = document.getElementById('theme-toggle-admin');

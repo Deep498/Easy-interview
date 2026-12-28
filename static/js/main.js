@@ -84,6 +84,28 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
+    // Prevent duplicate POST submissions on double-click
+    document.querySelectorAll('form[method="POST"], form[method="post"]').forEach(function(form) {
+        if (form.id === 'interview-form') return;
+        form.addEventListener('submit', function(e) {
+            if (form.dataset.submitting === 'true') {
+                e.preventDefault();
+                return;
+            }
+            form.dataset.submitting = 'true';
+            const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.style.opacity = '0.75';
+                submitBtn.style.cursor = 'wait';
+                const loadingText = submitBtn.getAttribute('data-loading-text');
+                if (loadingText && submitBtn.tagName === 'BUTTON') {
+                    submitBtn.textContent = loadingText;
+                }
+            }
+        });
+    });
+
     // Auto-dismiss alerts after 5 seconds
     const alerts = document.querySelectorAll('.alert');
     alerts.forEach(function(alert) {

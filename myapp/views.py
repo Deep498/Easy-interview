@@ -1,7 +1,10 @@
+import hashlib
 import json
 import time
 import re
 import uuid
+import os
+from concurrent.futures import ThreadPoolExecutor
 from django.core.files.storage import default_storage
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
@@ -17,8 +20,16 @@ from django.contrib.auth import get_user_model
 from django.core.serializers.json import DjangoJSONEncoder
 
 from .models import Interview, Question, Answer, SystemSettings, ExpertQuestion, LiveRoom
-from django.db.models.functions import Length
-from .ai_utils import extract_resume_text, generate_questions, evaluate_answer, generate_report, extract_skills_from_resume
+from django.db.models.functions import Length, TruncDate
+from .ai_utils import (
+    extract_resume_text,
+    generate_questions,
+    evaluate_answer,
+    generate_report,
+    extract_skills_from_resume,
+    analyze_resume,
+    match_skill_choices,
+)
 from .email_utils import send_email_api
 
 def cleanup_bad_data():
@@ -337,31 +348,138 @@ def reset_password_otp(request):
 # MAIN APP VIEWS
 # ============================================
 
+def _get_resumes_dir():
+    resumes_dir = os.path.join(settings.MEDIA_ROOT, 'resumes')
+    os.makedirs(resumes_dir, exist_ok=True)
+    return resumes_dir
+
+
+def _get_resume_pointer_path(user_id):
+    return os.path.join(_get_resumes_dir(), f"_latest_user_{user_id}.json")
+
+
+def _save_latest_resume_pointer(user_id, filename, uploaded_at=None, sha256_hash=""):
+    """Persist per-user latest resume metadata so it survives logout/login and restarts."""
+    try:
+        data = {
+            "filename": filename,
+            "uploaded_at": float(uploaded_at or time.time()),
+            "sha256": sha256_hash or "",
+        }
+        with open(_get_resume_pointer_path(user_id), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as exc:
+        print(f"Resume pointer save warning: {exc}")
+
+
+def _load_latest_resume_pointer(user_id):
+    pointer_path = _get_resume_pointer_path(user_id)
+    if not os.path.exists(pointer_path):
+        return None
+    try:
+        with open(pointer_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("filename"):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def _clean_display_resume_name(filename):
+    """Strip internal user_<id>_<ts>_ prefix for user-friendly display."""
+    base = os.path.basename(filename or "")
+    return re.sub(r"^user_\d+_\d+_", "", base)
+
+
+def _get_latest_resume_info(user, session=None):
+    """
+    Resolve the user's absolute latest existing resume file across:
+    1. Active session upload
+    2. Per-user persistent resume pointer file
+    3. Latest Interview record in DB
+    Returns dict {filename, display_name, rel_path, full_path, uploaded_at, sha256, latest_db_interview} or None.
+    """
+    resumes_dir = _get_resumes_dir()
+    latest_db = Interview.objects.filter(
+        user=user, resume__isnull=False
+    ).exclude(resume='').order_by('-created_at', '-id').first()
+
+    candidates = []
+
+    if session:
+        sess_fn = session.get('temp_resume_filename')
+        if sess_fn:
+            rel_path = f"resumes/{os.path.basename(sess_fn)}"
+            if default_storage.exists(rel_path):
+                candidates.append({
+                    'filename': os.path.basename(sess_fn),
+                    'rel_path': rel_path,
+                    'uploaded_at': float(session.get('temp_resume_uploaded_at') or time.time()),
+                    'sha256': session.get('last_resume_sha256', ''),
+                    'source': 'session',
+                })
+
+    pointer = _load_latest_resume_pointer(user.id)
+    if pointer:
+        ptr_fn = os.path.basename(pointer['filename'])
+        rel_path = f"resumes/{ptr_fn}"
+        if default_storage.exists(rel_path):
+            candidates.append({
+                'filename': ptr_fn,
+                'rel_path': rel_path,
+                'uploaded_at': float(pointer.get('uploaded_at') or time.time()),
+                'sha256': pointer.get('sha256', ''),
+                'source': 'pointer',
+            })
+
+    if latest_db and latest_db.resume:
+        db_rel = str(latest_db.resume)
+        if default_storage.exists(db_rel):
+            candidates.append({
+                'filename': os.path.basename(db_rel),
+                'rel_path': db_rel,
+                'uploaded_at': float(latest_db.created_at.timestamp()) if latest_db.created_at else time.time(),
+                'sha256': '',
+                'source': 'db',
+            })
+
+    if not candidates:
+        return None
+
+    best = max(candidates, key=lambda c: c['uploaded_at'])
+    best['display_name'] = _clean_display_resume_name(best['filename'])
+    best['latest_db_interview'] = latest_db
+    return best
+
+
 @login_required
 def home(request):
-    interviews = Interview.objects.filter(user=request.user)
-    total_interviews = interviews.count()
-    completed_interviews = interviews.filter(is_completed=True).count()
+    interviews = list(
+        Interview.objects.filter(user=request.user)
+        .only('id', 'is_completed', 'total_score', 'max_score', 'completed_at', 'created_at', 'interview_type', 'skills', 'resume')
+        .order_by('-completed_at', '-created_at')
+    )
+    total_interviews = len(interviews)
+    completed_list = [iv for iv in interviews if iv.is_completed]
+    completed_interviews = len(completed_list)
 
-    completed_set = interviews.filter(is_completed=True)
-    avg_score = 0
-    if completed_set.exists():
-        scores = []
-        for iv in completed_set:
-            if iv.max_score > 0:
-                scores.append((iv.total_score / iv.max_score) * 100)
-        if scores:
-            avg_score = round(sum(scores) / len(scores), 1)
+    scores = [
+        (iv.total_score / iv.max_score) * 100
+        for iv in completed_list
+        if iv.max_score > 0
+    ]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0
 
-    latest_interview = completed_set.order_by('-completed_at').first()
-    has_resume = interviews.filter(resume__isnull=False).exclude(resume='').exists()
+    latest_interview = completed_list[0] if completed_list else None
+    has_resume = any(bool(iv.resume) for iv in interviews) or bool(_get_latest_resume_info(request.user, request.session))
 
     # Upcoming Live Interviews
     upcoming_interviews = LiveRoom.objects.filter(
-        Q(participant=request.user) | Q(created_by=request.user), 
+        Q(participant=request.user) | Q(created_by=request.user),
         is_active=True,
         status__in=['scheduled', 'live']
-    ).order_by('scheduled_at').distinct()
+    ).select_related('created_by').order_by('scheduled_at').distinct()
 
     context = {
         'total_interviews': total_interviews,
@@ -391,10 +509,9 @@ def resume_view(request):
     if request.method == "POST":
         resume_file = request.FILES.get("resume")
         if not resume_file:
-            # Check if we already have a resume in session or database
-            if request.session.get('temp_resume_filename') or Interview.objects.filter(user=request.user, resume__isnull=False).exclude(resume='').exists():
+            if _get_latest_resume_info(request.user, request.session):
                 return redirect("configure_interview")
-            
+
             messages.error(request, "Please upload your resume")
             return redirect("resume")
 
@@ -402,43 +519,75 @@ def resume_view(request):
         if not resume_file.name.lower().endswith('.pdf'):
             messages.error(request, "Resume must be in PDF format.")
             return redirect("resume")
-        
+
         if resume_file.size > 3 * 1024 * 1024:
             messages.error(request, "Resume must be under 3 MB in size.")
             return redirect("resume")
 
-        # Use the field's upload_to and max_length without creating an interview yet.
-        pending = Interview(user=request.user)
-        pending.resume.save(resume_file.name, resume_file, save=False)
-        request.session['temp_resume_filename'] = pending.resume.name.removeprefix('resumes/')
+        # Compute file SHA-256 to prevent duplicate saves on rapid/double clicks
+        hasher = hashlib.sha256()
+        for chunk in resume_file.chunks():
+            hasher.update(chunk)
+        file_hash = hasher.hexdigest()
+        resume_file.seek(0)
+
+        now_ts = time.time()
+        existing_info = _get_latest_resume_info(request.user, request.session)
+        if existing_info and existing_info.get('sha256') == file_hash and default_storage.exists(existing_info['rel_path']):
+            filename = existing_info['filename']
+        else:
+            safe_base = re.sub(r'[^A-Za-z0-9._-]', '_', os.path.basename(resume_file.name))
+            unique_name = f"user_{request.user.id}_{int(now_ts * 1000)}_{safe_base}"
+            saved_path = default_storage.save(f"resumes/{unique_name}", resume_file)
+            filename = os.path.basename(saved_path)
+
+        # Persist in session AND per-user disk pointer AND any unstarted pending interview
+        request.session['temp_resume_filename'] = filename
+        request.session['temp_resume_uploaded_at'] = now_ts
+        request.session['last_resume_sha256'] = file_hash
+        request.session.pop('resume_analysis_cache', None)
+        _save_latest_resume_pointer(request.user.id, filename, uploaded_at=now_ts, sha256_hash=file_hash)
+
+        pending_unstarted = (
+            Interview.objects.filter(user=request.user, is_completed=False)
+            .annotate(q_count=Count('questions'), a_count=Count('answers'))
+            .filter(q_count=0, a_count=0)
+            .order_by('-created_at', '-id')
+            .first()
+        )
+        if pending_unstarted:
+            pending_unstarted.resume.name = f"resumes/{filename}"
+            pending_unstarted.created_at = timezone.now()
+            pending_unstarted.save(update_fields=['resume', 'created_at'])
 
         return redirect("configure_interview")
 
-    latest_with_resume = Interview.objects.filter(
-        user=request.user, resume__isnull=False
-    ).exclude(resume='').order_by('-created_at').first()
+    latest_info = _get_latest_resume_info(request.user, request.session)
 
     return render(request, "myapp/resume.html", {
-        'latest_resume': latest_with_resume,
-        'temp_resume_filename': request.session.get('temp_resume_filename'),
+        'latest_resume': latest_info['latest_db_interview'] if latest_info else None,
+        'temp_resume_filename': latest_info['display_name'] if latest_info else None,
+        'active_resume_name': latest_info['display_name'] if latest_info else None,
     })
 
 
 @login_required
 def configure_interview(request):
     """Configure interview settings (Step 2)."""
-    filename = request.session.get('temp_resume_filename')
-    latest_with_resume = Interview.objects.filter(
-        user=request.user, resume__isnull=False
-    ).exclude(resume='').order_by('-created_at').first()
-    
-    if not filename and not latest_with_resume:
+    latest_info = _get_latest_resume_info(request.user, request.session)
+    if not latest_info:
         messages.error(request, "Please upload a resume first.")
         return redirect("resume")
 
-    resume_name = f"resumes/{filename}" if filename else latest_with_resume.resume.name
 
     if request.method == "POST":
+        # Prevent duplicate Interview creation on double-click/double-POST
+        submitted_token = request.POST.get("config_submit_token", "").strip()
+        session_token = request.session.get("config_submit_token")
+        if submitted_token and submitted_token != session_token:
+            messages.info(request, "Your configuration was already saved.")
+            return redirect("home")
+
         interview_type = request.POST.get("interview_type")
         skills = request.POST.getlist("skills")
         difficulty_level = request.POST.get("difficulty_level", "medium")
@@ -451,140 +600,212 @@ def configure_interview(request):
             messages.error(request, "Please select at least one skill for a Technical Interview.")
             return redirect("configure_interview")
 
-        # For HR interviews, we can default to 'general' or allow empty skills list
         if not skills:
             skills = ['general']
 
-        Interview.objects.create(
+        # Consume submit token after validation succeeds
+        request.session.pop("config_submit_token", None)
+
+        interview = Interview.objects.create(
             user=request.user,
-            resume=resume_name,
+            resume=latest_info['rel_path'],
             interview_type=interview_type,
             skills=','.join(skills),
             difficulty_level=difficulty_level,
         )
+        interview.resume.name = latest_info['rel_path']
+        interview.save(update_fields=['resume'])
+
         request.session.pop('temp_resume_filename', None)
+        request.session.pop('temp_resume_uploaded_at', None)
+        _save_latest_resume_pointer(
+            request.user.id,
+            latest_info['filename'],
+            uploaded_at=time.time(),
+            sha256_hash=latest_info.get('sha256', ''),
+        )
 
         messages.success(request, "Configuration saved successfully! Click 'Start Interview' to begin.")
         return redirect("home")
 
-    # Extract skills from resume for pre-selection
-    resume_text = _read_resume(resume_name)
-    detected_skills = extract_skills_from_resume(resume_text) if resume_text else []
+    # Generate one-time token for form submission deduplication
+    submit_token = uuid.uuid4().hex
+    request.session["config_submit_token"] = submit_token
+
+    # Analyze resume once per file fingerprint (prevents repeated Gemini API calls on refresh)
+    rel_path = latest_info['rel_path']
+    has_api_key = bool((getattr(settings, 'GEMINI_API_KEY', '') or '').strip())
+    cache_key = f"{rel_path}:{int(latest_info['uploaded_at'])}:{int(has_api_key)}"
+    cached = request.session.get('resume_analysis_cache')
+
+    if isinstance(cached, dict) and cached.get('cache_key') == cache_key and isinstance(cached.get('analysis'), dict):
+        analysis = cached['analysis']
+    else:
+        with default_storage.open(rel_path, 'rb') as f:
+            resume_text = extract_resume_text(f)
+        analysis = analyze_resume(resume_text)
+        request.session['resume_analysis_cache'] = {
+            'cache_key': cache_key,
+            'analysis': analysis,
+        }
+
+    detected_skills = analysis.get('skills', [])
+    detected_technologies = analysis.get('technologies', [])
+    detected_education = analysis.get('education', [])
+    detected_experience = analysis.get('experience', [])
+    resume_summary = analysis.get('summary', '')
+    combined_for_matching = detected_skills + detected_technologies
+    matched_skill_values = match_skill_choices(combined_for_matching, Interview.SKILL_CHOICES)
 
     return render(request, "myapp/configure_interview.html", {
         'skill_choices': Interview.SKILL_CHOICES,
-        'has_new_upload': bool(filename),
-        'latest_resume': latest_with_resume,
+        'has_new_upload': bool(request.session.get('temp_resume_filename')),
+        'latest_resume': latest_info.get('latest_db_interview'),
+        'active_resume_name': latest_info['display_name'],
         'detected_skills': detected_skills,
+        'detected_technologies': detected_technologies,
+        'detected_education': detected_education,
+        'detected_experience': detected_experience,
+        'resume_summary': resume_summary,
+        'matched_skill_values': matched_skill_values,
+        'ai_available': analysis.get('ai_used', False),
+        'ai_error_message': analysis.get('error_message', ''),
+        'config_submit_token': submit_token,
     })
+
 
 @login_required
 @never_cache
 def view_resume(request):
     """View the latest uploaded resume."""
-    latest_with_resume = Interview.objects.filter(
-        user=request.user, resume__isnull=False
-    ).exclude(resume='').order_by('-created_at').first()
-    
-    if not latest_with_resume:
+    latest_info = _get_latest_resume_info(request.user, request.session)
+    if not latest_info:
         messages.error(request, "No resume found. Please upload one first.")
         return redirect("resume")
-        
+
+    cache_bust = int(latest_info['uploaded_at'] * 1000)
+    resume_url = f"{reverse('serve_latest_resume')}?v={cache_bust}"
+
     return render(request, "myapp/view_resume.html", {
-        'resume_url': latest_with_resume.resume.url,
+        'resume_url': resume_url,
+        'resume_filename': latest_info['display_name'],
     })
+
+
+@login_required
+def serve_latest_resume(request):
+    """Stream the user's latest uploaded resume inline with strict no-cache headers."""
+    latest_info = _get_latest_resume_info(request.user, request.session)
+    if not latest_info or not default_storage.exists(latest_info['rel_path']):
+        messages.error(request, "No resume found. Please upload one first.")
+        return redirect("resume")
+
+    response = FileResponse(
+        default_storage.open(latest_info['rel_path'], 'rb'),
+        content_type='application/pdf',
+    )
+    safe_name = latest_info['display_name'].replace('"', '')
+    response['Content-Disposition'] = f'inline; filename="{safe_name}"'
+    response['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response['Pragma'] = 'no-cache'
+    response['Expires'] = '0'
+    return response
+
 
 @login_required
 def start_interview(request):
     """Start a new interview using the latest uploaded resume."""
-    # Look for the absolute latest in-progress interview
     latest_iv = Interview.objects.filter(
         user=request.user, is_completed=False
-    ).order_by('-created_at').first()
+    ).order_by('-created_at', '-id').first()
 
-    if latest_iv and latest_iv.questions.count() > 0:
-        # Only resume if the absolute latest session already has questions
+    latest_info = _get_latest_resume_info(request.user, request.session)
+
+    # Check if user uploaded a newer resume than the existing in-progress interview
+    has_newer_resume = False
+    if latest_iv and latest_info:
+        iv_ts = latest_iv.created_at.timestamp() if latest_iv.created_at else 0
+        if str(latest_iv.resume) != latest_info['rel_path'] and latest_info['uploaded_at'] > iv_ts:
+            has_newer_resume = True
+
+    if latest_iv and not has_newer_resume and latest_iv.questions.exists():
         return redirect("interview", interview_id=latest_iv.id)
 
-    latest_with_resume = Interview.objects.filter(
-        user=request.user, resume__isnull=False
-    ).exclude(resume='').order_by('-created_at').first()
-
-    if not latest_iv and not latest_with_resume:
+    if not latest_iv and not latest_info:
         messages.warning(request, "Please upload your resume first before starting an interview.")
         return redirect("resume")
 
-    # If we have a latest_iv but it has no questions, use it. Otherwise create new.
-    if latest_iv and latest_iv.questions.count() == 0:
+    if latest_iv and not has_newer_resume and not latest_iv.questions.exists():
         interview = latest_iv
+        if latest_info and str(interview.resume) != latest_info['rel_path']:
+            interview.resume.name = latest_info['rel_path']
+            interview.save(update_fields=['resume'])
     else:
+        source_iv = latest_iv or (latest_info.get('latest_db_interview') if latest_info else None)
         interview = Interview.objects.create(
             user=request.user,
-            resume=latest_with_resume.resume,
-            interview_type=latest_with_resume.interview_type,
-            skills=latest_with_resume.skills,
-            difficulty_level=latest_with_resume.difficulty_level,
+            resume=latest_info['rel_path'] if latest_info else source_iv.resume,
+            interview_type=source_iv.interview_type if source_iv else 'technical',
+            skills=source_iv.skills if source_iv else 'general',
+            difficulty_level=source_iv.difficulty_level if source_iv else 'medium',
         )
+        request.session.pop('temp_resume_filename', None)
+        request.session.pop('temp_resume_uploaded_at', None)
 
-    # Extract resume text
-    resume_text = _read_resume(interview.resume.name)
-
-    # Get skills as a list for filtering and AI
+    with default_storage.open(str(interview.resume), 'rb') as f:
+        resume_text = extract_resume_text(f)
     skills_list = interview.skills_list
 
-    # Get all previously seen questions for this user to avoid repeats
-    # Normalize by stripping whitespace and converting to lowercase for robust matching
     seen_qs_raw = list(Question.objects.filter(
         interview__user=request.user
     ).values_list('question_text', flat=True))
     seen_questions = [q.strip().lower() for q in seen_qs_raw if q]
 
-    # 1. Fetch matching expert questions (Up to 5, excluding junk ones)
     import random as _random
     all_expert_qs = list(ExpertQuestion.objects.filter(
         skill__in=skills_list,
         difficulty=interview.difficulty_level,
     ).annotate(text_len=Length('question_text')).filter(text_len__gte=10))
-    
-    # Filter out seen ones manually for better matching (case-insensitive)
+
     available_expert_qs = [
-        eq for eq in all_expert_qs 
+        eq for eq in all_expert_qs
         if eq.question_text.strip().lower() not in seen_questions
     ]
-    
     _random.shuffle(available_expert_qs)
     picked_expert_qs = available_expert_qs[:5]
 
-    # 2. Add picked expert questions as Question objects
+    questions_to_create = []
     for idx, eq in enumerate(picked_expert_qs):
-        Question.objects.create(
+        questions_to_create.append(Question(
             interview=interview,
             question_text=eq.question_text,
             ideal_answer=eq.ideal_answer or '',
             order=idx + 1,
-        )
+        ))
 
-    # 3. Generate remaining questions using AI (up to total 10)
     needed_ai_count = 10 - len(picked_expert_qs)
     if needed_ai_count > 0:
         questions_data = generate_questions(
-            resume_text, 
-            interview.interview_type, 
-            skills_list, 
+            resume_text,
+            interview.interview_type,
+            skills_list,
             interview.difficulty_level,
             count=needed_ai_count,
-            seen_questions=seen_questions # Pass seen list to AI
+            seen_questions=seen_questions,
         )
-        
+
         current_order = len(picked_expert_qs)
-        for idx, q_data in enumerate(questions_data):
+        for q_data in questions_data:
             current_order += 1
-            Question.objects.create(
+            questions_to_create.append(Question(
                 interview=interview,
                 question_text=q_data.get('question', f'Question {current_order}'),
                 ideal_answer=q_data.get('ideal_answer', ''),
                 order=current_order,
-            )
+            ))
+
+    if questions_to_create:
+        Question.objects.bulk_create(questions_to_create)
 
     return redirect("interview", interview_id=interview.id)
 
@@ -597,20 +818,21 @@ def take_interview(request, interview_id):
     if interview.is_completed:
         return redirect("result", interview_id=interview.id)
 
-    questions = Question.objects.filter(interview=interview).order_by('order')
+    questions = list(Question.objects.filter(interview=interview).order_by('order'))
 
-    if not questions.exists():
+    if not questions:
         messages.error(request, "No questions were generated. Please try starting a new interview.")
         return redirect("home")
 
     # Serialize questions as proper JSON for JavaScript
-    questions_list = []
-    for q in questions:
-        questions_list.append({
+    questions_list = [
+        {
             'id': q.id,
             'question_text': q.question_text,
             'order': q.order,
-        })
+        }
+        for q in questions
+    ]
 
     questions_json = json.dumps(questions_list, cls=DjangoJSONEncoder)
 
@@ -621,16 +843,14 @@ def take_interview(request, interview_id):
         'medium': 20,
         'hard': 10
     }
-    
+
     timer_minutes = difficulty_timers.get(interview.difficulty_level, 25)
-    # Note: We use timer_minutes for local calculation, no need to overwrite global system_settings.interview_timer
 
     # === TIMER PERSISTENCE: compute remaining seconds ===
     total_seconds = timer_minutes * 60
     now = timezone.now()
 
     if not interview.started_at:
-        # First visit — record start time
         interview.started_at = now
         interview.save(update_fields=['started_at'])
         remaining_seconds = total_seconds
@@ -644,15 +864,23 @@ def take_interview(request, interview_id):
             interview.is_completed = True
             interview.completed_at = now
             interview.save()
-            # Create empty answers for unanswered questions
-            for question in questions:
-                if not Answer.objects.filter(interview=interview, question=question).exists():
-                    Answer.objects.create(
-                        interview=interview, question=question,
-                        user_answer='(No answer provided - time expired)',
-                        marks_obtained=0, max_marks=10,
-                        feedback='Time expired before this question was answered.'
-                    )
+            existing_q_ids = set(
+                Answer.objects.filter(interview=interview).values_list('question_id', flat=True)
+            )
+            missing_answers = [
+                Answer(
+                    interview=interview,
+                    question=question,
+                    user_answer='(No answer provided - time expired)',
+                    marks_obtained=0,
+                    max_marks=10,
+                    feedback='Time expired before this question was answered.',
+                )
+                for question in questions
+                if question.id not in existing_q_ids
+            ]
+            if missing_answers:
+                Answer.objects.bulk_create(missing_answers)
             generate_report(interview)
             messages.warning(request, '⏰ Your interview time expired. Here are your results.')
         return redirect("result", interview_id=interview.id)
@@ -661,7 +889,7 @@ def take_interview(request, interview_id):
     return render(request, "myapp/interview.html", {
         "interview": interview,
         "questions_json": questions_json,
-        "total_questions": questions.count(),
+        "total_questions": len(questions),
         "system_settings": system_settings,
         "remaining_seconds": remaining_seconds,
     })
@@ -678,37 +906,43 @@ def submit_interview(request, interview_id):
     if interview.is_completed:
         return redirect("result", interview_id=interview.id)
 
-    questions = Question.objects.filter(interview=interview).order_by('order')
+    questions = list(Question.objects.filter(interview=interview).order_by('order'))
+    submitted_texts = [
+        request.POST.get(f"answer_{q.id}", "").strip() or "(No answer provided)"
+        for q in questions
+    ]
 
-    # Process each answer
-    for question in questions:
-        user_answer = request.POST.get(f"answer_{question.id}", "").strip()
-        if not user_answer:
-            user_answer = "(No answer provided)"
-
-        # AI evaluation for each answer
-        score, feedback = evaluate_answer(
-            question.question_text,
-            user_answer,
-            question.ideal_answer or "",
+    # Evaluate answers concurrently to avoid serial API wait
+    def _eval_one(item):
+        q, ans_text = item
+        return evaluate_answer(
+            q.question_text,
+            ans_text,
+            q.ideal_answer or "",
             interview.interview_type,
         )
 
-        Answer.objects.create(
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        eval_results = list(pool.map(_eval_one, zip(questions, submitted_texts)))
+
+    answer_objs = [
+        Answer(
             interview=interview,
-            question=question,
-            user_answer=user_answer,
+            question=q,
+            user_answer=ans_text,
             marks_obtained=score,
             max_marks=10,
             feedback=feedback,
         )
+        for q, ans_text, (score, feedback) in zip(questions, submitted_texts, eval_results)
+    ]
+    if answer_objs:
+        Answer.objects.bulk_create(answer_objs)
 
-    # Mark as completed
     interview.is_completed = True
     interview.completed_at = timezone.now()
     interview.save()
 
-    # Generate comprehensive AI report (strengths, improvements, summary)
     generate_report(interview)
 
     messages.success(request, "Interview completed! Here's your AI-generated report.")
@@ -734,48 +968,51 @@ def result(request, interview_id):
 @login_required
 def retry_interview(request, interview_id=None):
     """Retry interview – uses same resume, generates new questions."""
+    latest_info = _get_latest_resume_info(request.user, request.session)
     if interview_id:
         old_interview = get_object_or_404(Interview, id=interview_id, user=request.user)
         source = old_interview
+        resume_ref = latest_info['rel_path'] if latest_info else source.resume
     else:
-        source = Interview.objects.filter(
-            user=request.user, resume__isnull=False
-        ).exclude(resume='').order_by('-created_at').first()
+        source = latest_info.get('latest_db_interview') if latest_info else None
+        resume_ref = latest_info['rel_path'] if latest_info else (source.resume if source else None)
 
-    if not source:
+    if not resume_ref and not source:
         messages.warning(request, "Please upload your resume first.")
         return redirect("resume")
 
-    # Create new interview using same resume
+    # Create new interview using latest resume
     interview = Interview.objects.create(
         user=request.user,
-        resume=source.resume,
-        interview_type=source.interview_type,
-        skills=source.skills,
+        resume=resume_ref,
+        interview_type=source.interview_type if source else 'technical',
+        skills=source.skills if source else 'general',
+        difficulty_level=source.difficulty_level if source else 'medium',
     )
 
-    # Get all previously seen questions for this user to avoid repeats
     seen_qs_raw = list(Question.objects.filter(
         interview__user=request.user
     ).values_list('question_text', flat=True))
-    seen_questions_normalized = [q.strip().lower() for q in seen_qs_raw if q]
 
-    # Extract resume and generate fresh questions
-    resume_text = _read_resume(interview.resume.name)
+    with default_storage.open(str(interview.resume), 'rb') as f:
+        resume_text = extract_resume_text(f)
     questions_data = generate_questions(
-        resume_text, 
-        interview.interview_type, 
+        resume_text,
+        interview.interview_type,
         interview.skills_list,
-        seen_questions=seen_qs_raw # Pass raw list to AI for context
+        interview.difficulty_level,
+        seen_questions=seen_qs_raw,
     )
 
-    for idx, q_data in enumerate(questions_data):
-        Question.objects.create(
+    Question.objects.bulk_create([
+        Question(
             interview=interview,
             question_text=q_data.get('question', f'Question {idx + 1}'),
             ideal_answer=q_data.get('ideal_answer', ''),
             order=idx + 1,
         )
+        for idx, q_data in enumerate(questions_data)
+    ])
 
     return redirect("interview", interview_id=interview.id)
 
@@ -783,24 +1020,21 @@ def retry_interview(request, interview_id=None):
 @login_required
 def history_view(request):
     """Interview history."""
-    interviews = Interview.objects.filter(user=request.user).order_by("-created_at")
+    interviews = list(Interview.objects.filter(user=request.user).order_by("-created_at"))
 
-    # Stats for the history page
-    completed = interviews.filter(is_completed=True)
-    total_all = interviews.count()
-    completed_count = completed.count()
+    total_all = len(interviews)
+    completed = [iv for iv in interviews if iv.is_completed]
+    completed_count = len(completed)
+    technical_count = sum(1 for iv in interviews if iv.interview_type == 'technical')
+    hr_count = sum(1 for iv in interviews if iv.interview_type == 'hr')
 
-    avg_score = 0
-    best_score = 0
-    if completed.exists():
-        scores = []
-        for iv in completed:
-            if iv.max_score > 0:
-                pct = (iv.total_score / iv.max_score) * 100
-                scores.append(pct)
-        if scores:
-            avg_score = round(sum(scores) / len(scores), 1)
-            best_score = round(max(scores), 0)
+    scores = [
+        (iv.total_score / iv.max_score) * 100
+        for iv in completed
+        if iv.max_score > 0
+    ]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0
+    best_score = round(max(scores), 0) if scores else 0
 
     return render(request, "myapp/history.html", {
         "interviews": interviews,
@@ -808,41 +1042,30 @@ def history_view(request):
         "completed_count": completed_count,
         "avg_score": avg_score,
         "best_score": best_score,
-        "technical_count": interviews.filter(interview_type='technical').count(),
-        "hr_count": interviews.filter(interview_type='hr').count(),
+        "technical_count": technical_count,
+        "hr_count": hr_count,
     })
 
 
 @login_required
 def profile_view(request):
-    all_interviews = Interview.objects.filter(user=request.user)
-    completed = all_interviews.filter(is_completed=True)
-    total_interviews = completed.count()
+    all_interviews = list(Interview.objects.filter(user=request.user).order_by('-completed_at', '-created_at'))
+    completed = [iv for iv in all_interviews if iv.is_completed]
+    total_interviews = len(completed)
 
-    avg_score = 0
-    if completed.exists():
-        scores = []
-        for iv in completed:
-            if iv.max_score > 0:
-                scores.append((iv.total_score / iv.max_score) * 100)
-        if scores:
-            avg_score = round(sum(scores) / len(scores), 1)
+    scores = [
+        (iv.total_score / iv.max_score) * 100
+        for iv in completed
+        if iv.max_score > 0
+    ]
+    avg_score = round(sum(scores) / len(scores), 1) if scores else 0
 
-    # Recent interviews for history
-    recent_interviews = completed.order_by('-completed_at')[:5]
+    recent_interviews = completed[:5]
+    best_interview = max(completed, key=lambda iv: iv.score_percentage, default=None)
+    best_pct = best_interview.score_percentage if best_interview else 0
 
-    # Best score
-    best_interview = None
-    best_pct = 0
-    for iv in completed:
-        pct = iv.score_percentage
-        if pct > best_pct:
-            best_pct = pct
-            best_interview = iv
-
-    # Count by type
-    technical_count = completed.filter(interview_type='technical').count()
-    hr_count = completed.filter(interview_type='hr').count()
+    technical_count = sum(1 for iv in completed if iv.interview_type == 'technical')
+    hr_count = sum(1 for iv in completed if iv.interview_type == 'hr')
 
     return render(request, "myapp/profile.html", {
         "user": request.user,
@@ -853,7 +1076,7 @@ def profile_view(request):
         "best_score": best_pct,
         "technical_count": technical_count,
         "hr_count": hr_count,
-        "total_all": all_interviews.count(),
+        "total_all": len(all_interviews),
     })
 
 
@@ -955,11 +1178,9 @@ def admin_dashboard(request):
     if not request.user.is_staff:
         return redirect("home")
 
-    # Clean up garbage data (shorter than 10 chars) automatically
-    cleanup_bad_data()
-
     # Handle demo data generation if requested
     if request.GET.get('generate_demo') == 'true':
+        cleanup_bad_data()
         import random
         from datetime import timedelta
         try:
@@ -1007,48 +1228,68 @@ def admin_dashboard(request):
     today = timezone.now().date()
     seven_days_ago = timezone.now() - timedelta(days=7)
 
-    total_users = User.objects.filter(is_staff=False).count()
-    active_users = User.objects.filter(is_active=True, is_staff=False).count()
-    blocked_users = User.objects.filter(is_active=False, is_staff=False).count()
-    today_signups = User.objects.filter(date_joined__date=today).count()
+    user_stats = User.objects.filter(is_staff=False).aggregate(
+        total_users=Count('id'),
+        active_users=Count('id', filter=Q(is_active=True)),
+        blocked_users=Count('id', filter=Q(is_active=False)),
+        today_signups=Count('id', filter=Q(date_joined__date=today)),
+    )
+    total_users = user_stats['total_users']
+    active_users = user_stats['active_users']
+    blocked_users = user_stats['blocked_users']
+    today_signups = user_stats['today_signups']
 
-    total_interviews = Interview.objects.count()
-    completed_interviews = Interview.objects.filter(is_completed=True).count()
-    in_progress_interviews = Interview.objects.filter(is_completed=False).count()
-    interviews_today = Interview.objects.filter(created_at__date=today).count()
-    interviews_this_week = Interview.objects.filter(created_at__gte=seven_days_ago).count()
+    iv_stats = Interview.objects.aggregate(
+        total_interviews=Count('id'),
+        completed_interviews=Count('id', filter=Q(is_completed=True)),
+        in_progress_interviews=Count('id', filter=Q(is_completed=False)),
+        interviews_today=Count('id', filter=Q(created_at__date=today)),
+        interviews_this_week=Count('id', filter=Q(created_at__gte=seven_days_ago)),
+        technical_count=Count('id', filter=Q(interview_type='technical')),
+        hr_count=Count('id', filter=Q(interview_type='hr')),
+        avg_score_raw=Avg('total_score', filter=Q(is_completed=True)),
+        avg_max_raw=Avg('max_score', filter=Q(is_completed=True)),
+        low_scores=Count('id', filter=Q(is_completed=True, total_score__lt=F('max_score') * 0.4)),
+        mid_scores=Count('id', filter=Q(is_completed=True, total_score__gte=F('max_score') * 0.4, total_score__lt=F('max_score') * 0.7)),
+        high_scores=Count('id', filter=Q(is_completed=True, total_score__gte=F('max_score') * 0.7)),
+    )
+    total_interviews = iv_stats['total_interviews']
+    completed_interviews = iv_stats['completed_interviews']
+    in_progress_interviews = iv_stats['in_progress_interviews']
+    interviews_today = iv_stats['interviews_today']
+    interviews_this_week = iv_stats['interviews_this_week']
+    technical_count = iv_stats['technical_count']
+    hr_count = iv_stats['hr_count']
 
-    completed_qs = Interview.objects.filter(is_completed=True)
-    avg_score_raw = completed_qs.aggregate(Avg('total_score'))['total_score__avg'] or 0
-    avg_max_raw = completed_qs.aggregate(Avg('max_score'))['max_score__avg'] or 1
+    avg_score_raw = iv_stats['avg_score_raw'] or 0
+    avg_max_raw = iv_stats['avg_max_raw'] or 1
     avg_percentage = round((avg_score_raw / avg_max_raw) * 100, 1) if avg_max_raw > 0 else 0
-
     completion_rate = round((completed_interviews / total_interviews) * 100, 1) if total_interviews > 0 else 0
 
-    technical_count = Interview.objects.filter(interview_type='technical').count()
-    hr_count = Interview.objects.filter(interview_type='hr').count()
-
-    # Chart 1: Daily Trends (Last 7 days)
+    # Chart 1: Daily Trends (Last 7 days) in 1 grouped query
+    daily_rows = (
+        Interview.objects.filter(created_at__date__gte=today - timedelta(days=6))
+        .annotate(day=TruncDate('created_at'))
+        .values('day')
+        .annotate(cnt=Count('id'))
+    )
+    daily_map = {row['day']: row['cnt'] for row in daily_rows}
     trends_labels = []
     trends_data = []
     for i in range(6, -1, -1):
         day = today - timedelta(days=i)
         trends_labels.append(day.strftime("%b %d"))
-        trends_data.append(Interview.objects.filter(created_at__date=day).count())
+        trends_data.append(daily_map.get(day, 0))
 
     # Chart 2: Score Distribution (Completed interviews)
-    score_ranges = {
-        'Low (0-40%)': completed_qs.filter(total_score__lt=F('max_score') * 0.4).count(),
-        'Mid (40-70%)': completed_qs.filter(total_score__gte=F('max_score') * 0.4, total_score__lt=F('max_score') * 0.7).count(),
-        'High (70-100%)': completed_qs.filter(total_score__gte=F('max_score') * 0.7).count()
-    }
-    score_labels = list(score_ranges.keys())
-    score_data = list(score_ranges.values())
+    score_labels = ['Low (0-40%)', 'Mid (40-70%)', 'High (70-100%)']
+    score_data = [iv_stats['low_scores'], iv_stats['mid_scores'], iv_stats['high_scores']]
 
     # Recent activity
     recent_interviews = Interview.objects.select_related('user').order_by('-created_at')[:8]
 
     # Top performers
+    completed_qs = Interview.objects.filter(is_completed=True)
     top_performers = []
     for iv in completed_qs.select_related('user').order_by('-total_score')[:5]:
         pct = round((iv.total_score / iv.max_score) * 100, 1) if iv.max_score > 0 else 0
